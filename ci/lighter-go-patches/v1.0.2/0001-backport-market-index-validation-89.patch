@@ -1,0 +1,259 @@
+From 9ca0d2d972fa03f03741436487b2647e482871c0 Mon Sep 17 00:00:00 2001
+From: shigeo-nakamura <shigeo-nakamura@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:58:16 +0100
+Subject: [PATCH] Backport lighter-go #89 market-index validation to v1.0.2
+
+Lighter market IDs are no longer range-partitioned ([0,255) perps,
+[2048,4096) spot); SNDK was relisted as market 11649. Accept any index in
+[0, 32767] except the 255 sentinel, as upstream 8854554 does, and stop
+inferring the market type from the ID. Hashing, tx serialization and the C
+ABI are unchanged. Adds an offline signing regression test.
+---
+ client/market_index_backport_test.go   | 105 +++++++++++++++++++++++++
+ types/txtypes/cancel_order.go          |   7 +-
+ types/txtypes/constants.go             |   5 +-
+ types/txtypes/create_grouped_orders.go |   2 +-
+ types/txtypes/create_order.go          |  17 ++--
+ types/txtypes/modify_order.go          |   7 +-
+ types/txtypes/update_margin.go         |   2 +-
+ 7 files changed, 125 insertions(+), 20 deletions(-)
+ create mode 100644 client/market_index_backport_test.go
+
+diff --git a/client/market_index_backport_test.go b/client/market_index_backport_test.go
+new file mode 100644
+index 0000000..9bd3786
+--- /dev/null
++++ b/client/market_index_backport_test.go
+@@ -0,0 +1,105 @@
++package client
++
++// Regression test for the backport of elliottech/lighter-go #89 onto v1.0.2
++// (bot-strategy: Night Bridge entries failed with "MarketIndex is not valid"
++// after Lighter relisted SNDK as market 11649). Signs locally with a freshly
++// generated throwaway key and an explicit nonce: no network, no real key.
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/elliottech/lighter-go/types"
++	"github.com/elliottech/lighter-go/types/txtypes"
++)
++
++func newOfflineClient(t *testing.T) *TxClient {
++	t.Helper()
++	priv, _, err := GenerateAPIKey()
++	if err != nil {
++		t.Fatalf("GenerateAPIKey: %v", err)
++	}
++	c, err := NewTxClient(nil, priv, 1000, 3, 304)
++	if err != nil {
++		t.Fatalf("NewTxClient: %v", err)
++	}
++	return c
++}
++
++// Fixed expiry so two signings differ only in what the test varies.
++func nonceOps(n int64) *types.TransactOpts {
++	return &types.TransactOpts{Nonce: &n, ExpiredAt: 1795000000000}
++}
++
++func createReq(market int16) *types.CreateOrderTxReq {
++	return &types.CreateOrderTxReq{
++		MarketIndex: market, ClientOrderIndex: 7, BaseAmount: 1092, Price: 9204,
++		IsAsk: 0, Type: txtypes.LimitOrder, TimeInForce: txtypes.ImmediateOrCancel,
++		ReduceOnly: 0, TriggerPrice: 0, OrderExpiry: 0,
++	}
++}
++
++func TestBackportMarketIndexAcceptsNewIDs(t *testing.T) {
++	c := newOfflineClient(t)
++	for _, m := range []int16{0, 1, 139, 254, 2048, 4094, 4095, 11649, txtypes.MaxMarketIndex} {
++		tx, err := c.GetCreateOrderTransaction(createReq(m), nonceOps(5))
++		if err != nil {
++			t.Fatalf("create market %d: %v", m, err)
++		}
++		info, err := tx.GetTxInfo()
++		if err != nil {
++			t.Fatalf("tx info market %d: %v", m, err)
++		}
++		var decoded map[string]any
++		if err := json.Unmarshal([]byte(info), &decoded); err != nil {
++			t.Fatalf("decode market %d: %v", m, err)
++		}
++		if got := int16(decoded["MarketIndex"].(float64)); got != m {
++			t.Fatalf("tx_info MarketIndex = %d, want %d", got, m)
++		}
++		if _, err := c.GetCancelOrderTransaction(&types.CancelOrderTxReq{MarketIndex: m, Index: 9}, nonceOps(6)); err != nil {
++			t.Fatalf("cancel market %d: %v", m, err)
++		}
++		if _, err := c.GetModifyOrderTransaction(&types.ModifyOrderTxReq{MarketIndex: m, Index: 9, BaseAmount: 1092, Price: 9204}, nonceOps(7)); err != nil {
++			t.Fatalf("modify market %d: %v", m, err)
++		}
++	}
++}
++
++func TestBackportMarketIndexStillRejectsInvalid(t *testing.T) {
++	c := newOfflineClient(t)
++	for _, m := range []int16{-1, txtypes.NilMarketIndex} {
++		_, err := c.GetCreateOrderTransaction(createReq(m), nonceOps(5))
++		if err == nil || !strings.Contains(err.Error(), txtypes.ErrInvalidMarketIndex.Error()) {
++			t.Fatalf("create market %d: want ErrInvalidMarketIndex, got %v", m, err)
++		}
++		if _, err := c.GetCancelOrderTransaction(&types.CancelOrderTxReq{MarketIndex: m, Index: 9}, nonceOps(6)); err == nil {
++			t.Fatalf("cancel market %d accepted", m)
++		}
++	}
++}
++
++// The market index is part of the signed hash: the same order on two markets
++// must not produce the same tx hash (guards against a silent truncation).
++func TestBackportMarketIndexIsHashed(t *testing.T) {
++	c := newOfflineClient(t)
++	a, err := c.GetCreateOrderTransaction(createReq(11649), nonceOps(5))
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := c.GetCreateOrderTransaction(createReq(11649&0xff), nonceOps(5))
++	if err != nil {
++		t.Fatal(err)
++	}
++	same, err := c.GetCreateOrderTransaction(createReq(11649), nonceOps(5))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a.GetTxHash() != same.GetTxHash() {
++		t.Fatalf("signing is not deterministic for fixed inputs: %q vs %q", a.GetTxHash(), same.GetTxHash())
++	}
++	if a.GetTxHash() == "" || a.GetTxHash() == b.GetTxHash() {
++		t.Fatalf("hash for 11649 (%q) must differ from %d (%q)", a.GetTxHash(), 11649&0xff, b.GetTxHash())
++	}
++}
+diff --git a/types/txtypes/cancel_order.go b/types/txtypes/cancel_order.go
+index ab63b41..c55b508 100644
+--- a/types/txtypes/cancel_order.go
++++ b/types/txtypes/cancel_order.go
+@@ -50,9 +50,10 @@ func (txInfo *L2CancelOrderTxInfo) Validate() error {
+ 	}
+ 
+ 	// MarketIndex
+-	isSpotMarket := txInfo.MarketIndex >= MinSpotMarketIndex && txInfo.MarketIndex <= MaxSpotMarketIndex
+-	isPerpsMarket := txInfo.MarketIndex >= MinPerpsMarketIndex && txInfo.MarketIndex <= MaxPerpsMarketIndex
+-	if !isSpotMarket && !isPerpsMarket {
++	// Backport of elliottech/lighter-go #89 (8854554, in v1.0.10+): legacy market IDs were
++	// range-partitioned ([0, 255) perps, [2048, 4096) spot); new IDs (e.g. SNDK 11649 after the
++	// 2026-11 split relist) are not, so the SDK no longer infers the market type from the ID.
++	if txInfo.MarketIndex < MinMarketIndex || txInfo.MarketIndex == NilMarketIndex || txInfo.MarketIndex > MaxMarketIndex {
+ 		return ErrInvalidMarketIndex
+ 	}
+ 
+diff --git a/types/txtypes/constants.go b/types/txtypes/constants.go
+index 30148b4..a2b3deb 100644
+--- a/types/txtypes/constants.go
++++ b/types/txtypes/constants.go
+@@ -136,8 +136,9 @@ const (
+ 	MinPerpsMarketIndex int16 = 0
+ 	MaxPerpsMarketIndex int16 = 254 // (1 << 8) - 2
+ 	NilMarketIndex      int16 = 255
+-	MinSpotMarketIndex  int16 = 2048 // (1 << 11)
+-	MaxSpotMarketIndex  int16 = 4094 // (1 << 12) - 2
++	MaxMarketIndex      int16 = (1 << 15) - 1 // backport of lighter-go #89
++	MinSpotMarketIndex  int16 = 2048          // (1 << 11)
++	MaxSpotMarketIndex  int16 = 4094          // (1 << 12) - 2
+ 
+ 	NativeAssetIndex = uint16(1)
+ 	USDCAssetIndex   = uint16(3)
+diff --git a/types/txtypes/create_grouped_orders.go b/types/txtypes/create_grouped_orders.go
+index c1311db..bd82980 100644
+--- a/types/txtypes/create_grouped_orders.go
++++ b/types/txtypes/create_grouped_orders.go
+@@ -55,7 +55,7 @@ func (txInfo *L2CreateGroupedOrdersTxInfo) Validate() error {
+ 	}
+ 
+ 	// MarketIndex for first order
+-	if txInfo.Orders[0].MarketIndex < MinPerpsMarketIndex || txInfo.Orders[0].MarketIndex > MaxPerpsMarketIndex {
++	if txInfo.Orders[0].MarketIndex < MinPerpsMarketIndex || txInfo.Orders[0].MarketIndex == NilMarketIndex || txInfo.Orders[0].MarketIndex > MaxMarketIndex {
+ 		return ErrInvalidMarketIndex
+ 	}
+ 
+diff --git a/types/txtypes/create_order.go b/types/txtypes/create_order.go
+index 47739de..0d51683 100644
+--- a/types/txtypes/create_order.go
++++ b/types/txtypes/create_order.go
+@@ -48,9 +48,10 @@ func (txInfo *L2CreateOrderTxInfo) Validate() error {
+ 	}
+ 
+ 	// MarketIndex
+-	isSpotMarket := txInfo.MarketIndex >= MinSpotMarketIndex && txInfo.MarketIndex <= MaxSpotMarketIndex
+-	isPerpsMarket := txInfo.MarketIndex >= MinPerpsMarketIndex && txInfo.MarketIndex <= MaxPerpsMarketIndex
+-	if !isSpotMarket && !isPerpsMarket {
++	// Backport of elliottech/lighter-go #89 (8854554, in v1.0.10+): legacy market IDs were
++	// range-partitioned ([0, 255) perps, [2048, 4096) spot); new IDs (e.g. SNDK 11649 after the
++	// 2026-11 split relist) are not, so the SDK no longer infers the market type from the ID.
++	if txInfo.MarketIndex < MinMarketIndex || txInfo.MarketIndex == NilMarketIndex || txInfo.MarketIndex > MaxMarketIndex {
+ 		return ErrInvalidMarketIndex
+ 	}
+ 
+@@ -94,7 +95,7 @@ func (txInfo *L2CreateOrderTxInfo) Validate() error {
+ 	}
+ 
+ 	// ReduceOnly
+-	if (txInfo.ReduceOnly != 0 && txInfo.ReduceOnly != 1) || (isSpotMarket && txInfo.ReduceOnly == 1) {
++	if txInfo.ReduceOnly != 0 && txInfo.ReduceOnly != 1 {
+ 		return ErrOrderReduceOnlyInvalid
+ 	}
+ 
+@@ -121,9 +122,7 @@ func (txInfo *L2CreateOrderTxInfo) Validate() error {
+ 			return ErrOrderExpiryInvalid
+ 		}
+ 	case StopLossOrder, TakeProfitOrder:
+-		if !isPerpsMarket {
+-			return ErrOrderTypeInvalid
+-		} else if txInfo.TimeInForce != ImmediateOrCancel {
++		if txInfo.TimeInForce != ImmediateOrCancel {
+ 			return ErrOrderTimeInForceInvalid
+ 		} else if txInfo.TriggerPrice == NilOrderTriggerPrice {
+ 			return ErrOrderTriggerPriceInvalid
+@@ -131,9 +130,7 @@ func (txInfo *L2CreateOrderTxInfo) Validate() error {
+ 			return ErrOrderExpiryInvalid
+ 		}
+ 	case StopLossLimitOrder, TakeProfitLimitOrder:
+-		if !isPerpsMarket {
+-			return ErrOrderTypeInvalid
+-		} else if txInfo.TriggerPrice == NilOrderTriggerPrice {
++		if txInfo.TriggerPrice == NilOrderTriggerPrice {
+ 			return ErrOrderTriggerPriceInvalid
+ 		} else if txInfo.OrderExpiry == NilOrderExpiry {
+ 			return ErrOrderExpiryInvalid
+diff --git a/types/txtypes/modify_order.go b/types/txtypes/modify_order.go
+index 8922801..e2e3718 100644
+--- a/types/txtypes/modify_order.go
++++ b/types/txtypes/modify_order.go
+@@ -52,9 +52,10 @@ func (txInfo *L2ModifyOrderTxInfo) Validate() error {
+ 	}
+ 
+ 	// MarketIndex
+-	isSpotMarket := txInfo.MarketIndex >= MinSpotMarketIndex && txInfo.MarketIndex <= MaxSpotMarketIndex
+-	isPerpsMarket := txInfo.MarketIndex >= MinPerpsMarketIndex && txInfo.MarketIndex <= MaxPerpsMarketIndex
+-	if !isSpotMarket && !isPerpsMarket {
++	// Backport of elliottech/lighter-go #89 (8854554, in v1.0.10+): legacy market IDs were
++	// range-partitioned ([0, 255) perps, [2048, 4096) spot); new IDs (e.g. SNDK 11649 after the
++	// 2026-11 split relist) are not, so the SDK no longer infers the market type from the ID.
++	if txInfo.MarketIndex < MinMarketIndex || txInfo.MarketIndex == NilMarketIndex || txInfo.MarketIndex > MaxMarketIndex {
+ 		return ErrInvalidMarketIndex
+ 	}
+ 
+diff --git a/types/txtypes/update_margin.go b/types/txtypes/update_margin.go
+index b4a37b9..3f71bd9 100644
+--- a/types/txtypes/update_margin.go
++++ b/types/txtypes/update_margin.go
+@@ -50,7 +50,7 @@ func (txInfo *L2UpdateMarginTxInfo) Validate() error {
+ 	}
+ 
+ 	// MarketIndex
+-	if txInfo.MarketIndex < MinPerpsMarketIndex || txInfo.MarketIndex > MaxPerpsMarketIndex {
++	if txInfo.MarketIndex < MinPerpsMarketIndex || txInfo.MarketIndex == NilMarketIndex || txInfo.MarketIndex > MaxMarketIndex {
+ 		return ErrInvalidMarketIndex
+ 	}
+ 

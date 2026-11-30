@@ -17,6 +17,8 @@ scripts/venv/
 !deploy/arcus_vol/TOXICITY_PREREG.md
 !deploy/xvenue_hedge_arcus/README.md
 *.patch
+# Carried lighter-go backports are source, not scratch diffs (bot-strategy#1379).
+!ci/lighter-go-patches/**/*.patch
 pairtrade_history.json
 *.swp
 .venv/
