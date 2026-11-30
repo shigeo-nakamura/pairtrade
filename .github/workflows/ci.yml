@@ -8,6 +8,10 @@ on:
       - "Cargo.lock"
       - "build.rs"
       - ".github/workflows/**"
+      # Carried lighter-go patches (bot-strategy#1379): a patch change must
+      # rebuild, re-test and redeploy the signer (deploy never restarts).
+      - "ci/**"
+      - ".github/actions/build-libsigner-al2023/**"
       # The one configs/ exception (bot-strategy#952): a book instance's
       # config and its calendar are validated by `Scheduler::build` in
       # `cargo test --lib book::schedule`, which lives here, and the pair

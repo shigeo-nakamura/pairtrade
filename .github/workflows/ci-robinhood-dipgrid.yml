@@ -22,6 +22,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/ci-robinhood-dipgrid.yml"
+      # Carried lighter-go patches (bot-strategy#1379).
+      - "ci/**"
+      - ".github/actions/build-libsigner-al2023/**"
   workflow_dispatch:
     inputs:
       dex_connector_ref:
