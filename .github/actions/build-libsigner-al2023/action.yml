@@ -29,12 +29,25 @@ outputs:
 runs:
   using: composite
   steps:
+    # bot-strategy#1379: the checkout must have gone through
+    # ci/apply_lighter_go_patches.sh, which writes .debot-patches. Checked
+    # before the cache lookup so neither a restored nor a fresh build can
+    # silently be an unpatched signer; the marker also keys the cache.
+    - name: Require patched lighter-go checkout
+      shell: bash
+      env:
+        LIGHTER_GO_DIR: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        test -s "${LIGHTER_GO_DIR}/.debot-patches" || { echo "${LIGHTER_GO_DIR} was not patched: run ci/apply_lighter_go_patches.sh first" >&2; exit 1; }
+        cat "${LIGHTER_GO_DIR}/.debot-patches"
+
     - name: Cache libsigner (native arm64)
       id: cache
       uses: actions/cache@v5
       with:
         path: ${{ inputs.path }}/build/libsigner.so
-        key: ${{ runner.os }}-${{ runner.arch }}-libsigner-${{ inputs.lighter-go-ref }}-${{ inputs.image-cache-key }}-${{ hashFiles(format('{0}/go.sum', inputs.path)) }}
+        key: ${{ runner.os }}-${{ runner.arch }}-libsigner-${{ inputs.lighter-go-ref }}-${{ inputs.image-cache-key }}-${{ hashFiles(format('{0}/go.sum', inputs.path)) }}-${{ hashFiles(format('{0}/.debot-patches', inputs.path)) }}
 
     - name: Build libsigner in AL2023 (native arm64)
       if: steps.cache.outputs.cache-hit != 'true'
@@ -58,4 +71,4 @@ runs:
       uses: actions/cache/save@v5
       with:
         path: ${{ inputs.path }}/build/libsigner.so
-        key: ${{ runner.os }}-${{ runner.arch }}-libsigner-${{ inputs.lighter-go-ref }}-${{ inputs.image-cache-key }}-${{ hashFiles(format('{0}/go.sum', inputs.path)) }}
+        key: ${{ runner.os }}-${{ runner.arch }}-libsigner-${{ inputs.lighter-go-ref }}-${{ inputs.image-cache-key }}-${{ hashFiles(format('{0}/go.sum', inputs.path)) }}-${{ hashFiles(format('{0}/.debot-patches', inputs.path)) }}

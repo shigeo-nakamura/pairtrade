@@ -8,6 +8,10 @@ on:
       - "Cargo.lock"
       - "build.rs"
       - ".github/workflows/**"
+      # Carried lighter-go patches (bot-strategy#1379): a patch change must
+      # rebuild, re-test and redeploy the signer (deploy never restarts).
+      - "ci/**"
+      - ".github/actions/build-libsigner-al2023/**"
       # The one configs/ exception (bot-strategy#952): a book instance's
       # config and its calendar are validated by `Scheduler::build` in
       # `cargo test --lib book::schedule`, which lives here, and the pair
@@ -149,6 +153,11 @@ jobs:
           ref: ${{ env.LIGHTER_GO_REF }}
           path: lighter-go
 
+      - name: Apply lighter-go patches
+        # bot-strategy#1379: carried backports (ci/lighter-go-patches/<ref>/).
+        run: debot/ci/apply_lighter_go_patches.sh lighter-go "${LIGHTER_GO_REF}"
+        working-directory: ${{ github.workspace }}
+
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
@@ -158,6 +167,11 @@ jobs:
 
       - name: Build libsigner
         run: go build -buildmode=c-shared -trimpath -o libsigner.so ./sharedlib
+        working-directory: ${{ github.workspace }}/lighter-go
+
+      - name: Test carried lighter-go patches
+        # Offline signing for market 11649 / 0 / 255 with a throwaway key (bot-strategy#1379).
+        run: go test ./client/ -run Backport -count=1
         working-directory: ${{ github.workspace }}/lighter-go
 
       - name: Set up Rust
@@ -299,6 +313,11 @@ jobs:
           repository: elliottech/lighter-go
           ref: ${{ env.LIGHTER_GO_REF }}
           path: lighter-go
+
+      - name: Apply lighter-go patches
+        # bot-strategy#1379: carried backports (ci/lighter-go-patches/<ref>/).
+        run: debot/ci/apply_lighter_go_patches.sh lighter-go "${LIGHTER_GO_REF}"
+        working-directory: ${{ github.workspace }}
 
       - name: Resolve build image
         id: build_image
