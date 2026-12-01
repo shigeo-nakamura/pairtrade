@@ -383,7 +383,7 @@ class BookWatchdogTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await proven_break(216, t0), 2)  # SKHY: reserve used
         self.assertEqual(await proven_break(216, t0 + 20_000_000), 0)  # SKHY again: refused
-        self.assertEqual(await proven_break(139, t0 + 21_000_000), 2)  # SNDK: its own reserve
+        self.assertEqual(await proven_break(11649, t0 + 21_000_000), 2)  # SNDK: its own reserve
         self.assertEqual(await proven_break(216, t0 + 61_000_000), 2)  # SKHY: reserve back after 60 s
 
     async def test_unsynced_market_is_resubscribed_after_threshold(self) -> None:
