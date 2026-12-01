@@ -32,7 +32,7 @@
         {"symbol": "SKHY", "market_id": 216, "role": "kr_candidate"},
         {"symbol": "SKHYNIXUSD", "market_id": 161, "role": "kr_candidate"},
         {"symbol": "SAMSUNGUSD", "market_id": 162, "role": "kr_exploratory"},
-        {"symbol": "SNDK", "market_id": 139, "role": "us_candidate"},
+        {"symbol": "SNDK", "market_id": 11649, "role": "us_candidate"},
         {"symbol": "MU", "market_id": 164, "role": "us_candidate"},
         {"symbol": "WDC", "market_id": 223, "role": "us_exploratory"},
         {"symbol": "KIOXIA", "market_id": 225, "role": "us_exploratory"},
