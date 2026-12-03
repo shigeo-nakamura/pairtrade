@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "dex-connector"
-version = "4.7.47"
+version = "4.7.48"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
