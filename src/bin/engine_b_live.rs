@@ -2055,6 +2055,30 @@ impl LegFills {
     }
 }
 
+/// One-line rendering of a trade's settled record for the journal and
+/// the exit notification. `None` -- the venue's fills did not cover both
+/// legs -- is said in words, never rendered as a zero.
+fn settled_summary_text(settled: Option<&serde_json::Value>) -> String {
+    let Some(s) = settled else {
+        return "settled=unknown (the venue's fills do not cover both legs; the mid-based \
+                figure is the only one available)"
+            .to_string();
+    };
+    let num = |key: &str| s[key].as_f64();
+    match (
+        num("entry_vwap"),
+        num("exit_vwap"),
+        num("gross_pnl_usd"),
+        num("mid_estimate_error_usd"),
+    ) {
+        (Some(entry), Some(exit), Some(gross), Some(gap)) => format!(
+            "settled gross=${gross:.4} entry_vwap={entry:.4} exit_vwap={exit:.4} \
+             fills-minus-mid=${gap:+.4} (from the venue's fills; fees not included)"
+        ),
+        _ => "settled=unknown (the settled record is missing a field)".to_string(),
+    }
+}
+
 /// Shared cell the off-tick equity reader publishes into and the status
 /// writer samples (bot-strategy#919, pairtrade#316 Codex P1).
 #[derive(Default)]
@@ -5671,7 +5695,7 @@ impl EngineBLiveEngine {
         };
         log::info!(
             "[EXIT] side={} entry={:.4} exit={:.4} size={:.6} final_open={:.6} pnl=${:.2} \
-             (partials=${:.2}) held={}s entry_price_estimated={} (exit price is the WS mid, not the fill)",
+             (partials=${:.2}) held={}s entry_price_estimated={} (WS-mid estimate; the fill-based result is the [SETTLED] line)",
             pos.side,
             pos.entry_price,
             exit_price,
@@ -5708,6 +5732,14 @@ impl EngineBLiveEngine {
         // reads `settled`. When coverage is incomplete the whole block
         // is null rather than a partial number wearing a settled label.
         let settled = self.settled_trade_record(&pos, sign, pnl);
+        // Say what the account did in the journal too. The `[EXIT]` line
+        // above is the mid-based figure the risk state books; an operator
+        // reading only the journal took it for the trade's result. The
+        // fill-based figure is gross -- Lighter reports no per-fill fee
+        // through the connector -- and absent when the venue's fills do
+        // not cover both legs.
+        let settled_summary = settled_summary_text(settled.as_ref());
+        log::info!("[SETTLED] {} {settled_summary}", self.cfg.us_primary_symbol);
         // Best-effort here: the close has already been booked into the
         // durable state, and nothing re-derives it from this line.
         let _ = append_pnl_log(
@@ -5738,7 +5770,8 @@ impl EngineBLiveEngine {
                 self.cfg.us_primary_symbol
             ),
             format!(
-                "entry={:.4} exit={exit_price:.4} size={:.6} dry_run={}",
+                "entry={:.4} exit={exit_price:.4} size={:.6} dry_run={} (pnl above is the WS-mid \
+                 estimate) | {settled_summary}",
                 pos.entry_price, pos.size, self.cfg.dry_run
             ),
         );
@@ -11463,6 +11496,16 @@ mod tests {
         // Lighter reports no per-fill fee: null, never 0.0.
         assert_eq!(settled["entry_fee_usd"], serde_json::json!(null));
         assert_eq!(settled["exit_fee_usd"], serde_json::json!(null));
+        // The journal line says the same thing the ledger does.
+        let line = settled_summary_text(Some(settled));
+        assert!(line.contains("gross=$2.516"), "{line}");
+        assert!(line.contains("entry_vwap=1763.6000"), "{line}");
+        assert!(line.contains("exit_vwap=1719.1400"), "{line}");
+        assert!(line.contains("fills-minus-mid=$"), "{line}");
+        // Unknown is said in words, never as a number.
+        let unknown = settled_summary_text(None);
+        assert!(unknown.starts_with("settled=unknown"), "{unknown}");
+        assert!(!unknown.contains('$'), "{unknown}");
     }
 
     #[tokio::test]
