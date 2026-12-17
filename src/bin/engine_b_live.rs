@@ -6114,16 +6114,55 @@ impl EngineBLiveEngine {
         else {
             return;
         };
+        let now_us = self.now();
         let mut retired = 0usize;
         for fill in response.orders.iter() {
-            if self.seen_trade_ids.insert(fill.trade_id.clone()) {
-                retired += 1;
+            if fill.is_rejected || self.seen_trade_ids.contains(&fill.trade_id) {
+                continue;
             }
+            // Keep the journal complete: a fill that is retired here has
+            // either never been written by this process (a replay after
+            // a restart) or failed to be written by the harvest just
+            // before (pairtrade#436 Codex review). It is recorded under
+            // its own leg name, so a reader can tell it from a fill that
+            // was counted, and is retired whether or not the write
+            // lands -- leaving it unseen would fold it into the trade
+            // about to open, which is the defect this exists to stop.
+            let size = fill.filled_size.and_then(|v| v.to_f64());
+            let value = fill.filled_value.and_then(|v| v.to_f64());
+            let written = append_pnl_log(
+                &self.cfg.fills_log_path,
+                &serde_json::json!({
+                    "ts_us": now_us,
+                    "instance_id": self.cfg.instance_id,
+                    "symbol": self.cfg.us_primary_symbol,
+                    "leg": "pre_entry",
+                    "order_id": fill.order_id,
+                    "trade_id": fill.trade_id,
+                    "side": fill.filled_side.map(|s| s.to_string()),
+                    "size": size,
+                    "value": value,
+                    "price": match (size, value) {
+                        (Some(size), Some(value)) if size > 0.0 => Some(value / size),
+                        _ => None,
+                    },
+                    "fee_usd": fill.filled_fee.and_then(|f| f.to_f64()),
+                    "dry_run": self.cfg.dry_run,
+                }),
+            );
+            if !written {
+                log::error!(
+                    "[FILLS] could not journal pre-entry fill trade_id={} before retiring it",
+                    fill.trade_id
+                );
+            }
+            self.seen_trade_ids.insert(fill.trade_id.clone());
+            retired += 1;
         }
         if retired > 0 {
             log::info!(
                 "[FILLS] retired {retired} fill(s) that predate this entry; they belong to \
-                 no trade of this process and are not counted"
+                 no trade of this process and are not counted (journalled as leg=pre_entry)"
             );
         }
     }
@@ -12091,6 +12130,20 @@ mod tests {
             .push_fill("e1", OrderSide::Long, "1.1865", "84.30", None);
         h.harvest(T1_US).await;
         assert_eq!(h.engine.entry_fills.fills, 1, "only today's entry fill");
+        // The retired fill is journalled, under a leg that is not counted.
+        let raw = std::fs::read_to_string(&h.engine.cfg.fills_log_path).unwrap();
+        let legs: Vec<String> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .map(|r| {
+                format!(
+                    "{}:{}",
+                    r["trade_id"].as_str().unwrap(),
+                    r["leg"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(legs, vec!["old:pre_entry", "e1:entry"]);
 
         h.engine.record_entry(
             OpenPosition {
