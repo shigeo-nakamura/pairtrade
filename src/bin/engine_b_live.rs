@@ -5397,6 +5397,11 @@ impl EngineBLiveEngine {
         // Everything in the connector's fill cache at this instant was
         // traded before this order exists, so none of it can belong to
         // the trade about to open (bot-strategy#919).
+        //
+        // Harvest first, so a fill that straggled in for the previous
+        // trade still reaches the durable ledger under that trade's
+        // side; whatever remains unseen after it is retired uncounted.
+        self.harvest_fills(now_us).await;
         self.retire_fills_from_before_this_entry().await;
         let submit = self.submit_order(side, size, false).await;
         // Fresh clock: `now_us` is the tick's start time and the
@@ -6092,16 +6097,16 @@ impl EngineBLiveEngine {
     /// already been harvested (the ledger keeps its side for that), so
     /// only fills no trade of this process can claim are retired.
     ///
+    /// Unconditional on the ledger's state. A ledger left open by an
+    /// entry that was confirmed unfilled must not suppress this on the
+    /// next session (pairtrade#436 Codex review): the caller harvests
+    /// immediately before, so anything an open ledger could still claim
+    /// has been recorded by the time this runs.
+    ///
     /// If the cache read fails nothing is retired, and a stale fill may
     /// again break coverage: the settled figure stays unknown, which is
     /// the fail-closed outcome this record already has.
     async fn retire_fills_from_before_this_entry(&mut self) {
-        if self.fill_ledger_trade_open {
-            // A trade is still being accumulated; its fills are not
-            // stale. Only one entry is sent per session day, so this is
-            // not expected, and consuming them would be the worse error.
-            return;
-        }
         let Ok(response) = self
             .connector
             .get_filled_orders(&self.cfg.us_primary_symbol)
@@ -12142,17 +12147,25 @@ mod tests {
         assert!((h.engine.entry_fills.size - 0.05).abs() < 1e-12);
     }
 
-    /// A trade that is still accumulating keeps its fills: retiring is
-    /// only for the moment before an entry, when no ledger is open.
+    /// pairtrade#436 Codex review: an entry confirmed unfilled leaves
+    /// the ledger open. That must not stop the next session's send from
+    /// retiring what is in the cache.
     #[tokio::test]
-    async fn retiring_never_consumes_an_open_trades_fills() {
+    async fn a_ledger_left_open_by_an_unfilled_entry_does_not_block_retiring() {
         let mut h = harness();
+        // Yesterday's send, never filled: the ledger stays open.
+        h.engine.begin_fill_ledger(OrderSide::Short);
+        assert!(h.engine.fill_ledger_trade_open);
+        h.connector
+            .push_fill("old", OrderSide::Long, "0.0566", "1719.14", None);
+
+        h.engine.retire_fills_from_before_this_entry().await;
         h.engine.begin_fill_ledger(OrderSide::Long);
         h.connector
-            .push_fill("e1", OrderSide::Long, "1.1865", "84.30", None);
-        h.engine.retire_fills_from_before_this_entry().await;
+            .push_fill("e1", OrderSide::Long, "0.05", "1700.00", None);
         h.harvest(T1_US).await;
         assert_eq!(h.engine.entry_fills.fills, 1);
+        assert!((h.engine.entry_fills.size - 0.05).abs() < 1e-12);
     }
 
     /// pairtrade#320 Codex review round 6: the same inversion as the
