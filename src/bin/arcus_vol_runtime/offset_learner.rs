@@ -1774,11 +1774,7 @@ mod tests {
         let mut l = Learner::new(live(), LearnerState::default());
         l.state.live.insert(
             Window::Cash,
-            LiveChoice {
-                offset_bps: 12.0,
-                decided_ms: t0,
-                reason: "widest_no_eligible".into(),
-            },
+            LiveChoice { offset_bps: 12.0, decided_ms: t0, reason: "widest_no_eligible".into() },
         );
         l.state
             .contexts
