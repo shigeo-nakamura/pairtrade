@@ -5394,6 +5394,10 @@ impl EngineBLiveEngine {
             self.entry_marker_owned = false;
             return;
         }
+        // Everything in the connector's fill cache at this instant was
+        // traded before this order exists, so none of it can belong to
+        // the trade about to open (bot-strategy#919).
+        self.retire_fills_from_before_this_entry().await;
         let submit = self.submit_order(side, size, false).await;
         // Fresh clock: `now_us` is the tick's start time and the
         // eligibility fetch / position read / sendTx above can take
@@ -6066,6 +6070,57 @@ impl EngineBLiveEngine {
             // difference is the mark-versus-fill error and nothing else.
             "mid_estimate_error_usd": gross - mid_pnl,
         }))
+    }
+
+    /// Mark every fill the connector is serving right now as seen,
+    /// without counting it, immediately before an entry is sent.
+    ///
+    /// `seen_trade_ids` lives in memory, and a restart empties it while
+    /// the venue's account stream replays recent trades into the
+    /// connector's cache. With no ledger open nothing harvests them, so
+    /// they sit there until the next entry opens one -- and are then
+    /// sorted by side into *that* trade. On 2026-12-16, the first trade
+    /// after the 12-15 restart, the previous day's closing buy was
+    /// counted as a second entry fill of the new long; `covers()`
+    /// refused the doubled quantity and the trade settled as unknown
+    /// although both of its own fills were recorded.
+    ///
+    /// Run before the send, not at startup: the replay arrives whenever
+    /// the stream connects, and the one moment that is certainly after
+    /// it and certainly before this trade's first fill is here. A fill
+    /// of the previous trade that straggled in after its close has
+    /// already been harvested (the ledger keeps its side for that), so
+    /// only fills no trade of this process can claim are retired.
+    ///
+    /// If the cache read fails nothing is retired, and a stale fill may
+    /// again break coverage: the settled figure stays unknown, which is
+    /// the fail-closed outcome this record already has.
+    async fn retire_fills_from_before_this_entry(&mut self) {
+        if self.fill_ledger_trade_open {
+            // A trade is still being accumulated; its fills are not
+            // stale. Only one entry is sent per session day, so this is
+            // not expected, and consuming them would be the worse error.
+            return;
+        }
+        let Ok(response) = self
+            .connector
+            .get_filled_orders(&self.cfg.us_primary_symbol)
+            .await
+        else {
+            return;
+        };
+        let mut retired = 0usize;
+        for fill in response.orders.iter() {
+            if self.seen_trade_ids.insert(fill.trade_id.clone()) {
+                retired += 1;
+            }
+        }
+        if retired > 0 {
+            log::info!(
+                "[FILLS] retired {retired} fill(s) that predate this entry; they belong to \
+                 no trade of this process and are not counted"
+            );
+        }
     }
 
     /// Keep the ledger's key in step with the position it is recording.
@@ -12008,6 +12063,96 @@ mod tests {
             .as_f64()
             .unwrap();
         assert!((gross - 0.5).abs() < 1e-9, "gross {gross}");
+    }
+
+    /// bot-strategy#919, 2026-12-16: after a restart the venue replays
+    /// recent trades into the connector's cache. The previous day's
+    /// closing buy must not be counted as an entry fill of today's
+    /// long -- it doubled the entry quantity and the trade settled as
+    /// unknown.
+    #[tokio::test]
+    async fn a_fill_replayed_from_before_the_entry_is_not_counted() {
+        let mut h = harness();
+        // Yesterday's exit (a buy closing a short), replayed after the
+        // restart. Not a round size: 87.06 is not exact in binary.
+        h.connector
+            .push_fill("old", OrderSide::Long, "1.1374", "87.06", None);
+        h.harvest(T1_US).await;
+        assert_eq!(h.engine.entry_fills.fills, 0, "no ledger is open yet");
+
+        h.engine.retire_fills_from_before_this_entry().await;
+        h.engine.begin_fill_ledger(OrderSide::Long);
+        h.connector
+            .push_fill("e1", OrderSide::Long, "1.1865", "84.30", None);
+        h.harvest(T1_US).await;
+        assert_eq!(h.engine.entry_fills.fills, 1, "only today's entry fill");
+
+        h.engine.record_entry(
+            OpenPosition {
+                side: OrderSide::Long,
+                entry_price: 84.30,
+                entry_price_estimated: false,
+                entry_price_unknown: false,
+                size: 1.1865,
+                open_size: 1.1865,
+                realized_partial_pnl: 0.0,
+                entered_at_us: T1_US,
+                flatten_asap: false,
+                exit_deadline_us: Some(T2_US + 900_000_000),
+            },
+            0.068,
+            100.0,
+            "",
+        );
+        h.connector
+            .push_fill("x1", OrderSide::Short, "1.1865", "87.64", None);
+        h.harvest(T2_US).await;
+        h.engine.on_exit(87.565, T2_US).await;
+        let gross = last_pnl_record(&h)["settled"]["gross_pnl_usd"]
+            .as_f64()
+            .expect("both legs are covered, so the trade settles");
+        assert!((gross - 3.96291).abs() < 1e-6, "gross {gross}");
+    }
+
+    /// The same defect through the real send: a fresh process whose
+    /// connector already holds a replayed fill on the side of today's
+    /// entry. Pins that `maybe_enter` retires it before the order goes
+    /// out, not merely that the helper works when called.
+    #[tokio::test]
+    async fn the_entry_send_retires_replayed_fills_first() {
+        let mut h = harness();
+        h.connector
+            .push_fill("old", OrderSide::Long, "0.0566", "1719.14", None);
+        h.observe_all(T0_US, 180.0, 1700.0);
+        h.engine.maybe_capture_t0(T0_US);
+        h.observe_all(T1_US, 190.0, 1700.0);
+        h.engine.day.eligibility_confirmed = true;
+        h.set_now(T1_US + 1_000_000);
+        h.engine.maybe_enter(T1_US + 1_000_000).await;
+        assert_eq!(h.connector.order_count(), 1, "the entry was sent");
+        assert_eq!(h.engine.fill_ledger_entry_side, Some(OrderSide::Long));
+
+        h.connector
+            .push_fill("e1", OrderSide::Long, "0.05", "1700.00", None);
+        h.harvest(T1_US + 2_000_000).await;
+        assert_eq!(
+            h.engine.entry_fills.fills, 1,
+            "the replayed fill is not part of this trade"
+        );
+        assert!((h.engine.entry_fills.size - 0.05).abs() < 1e-12);
+    }
+
+    /// A trade that is still accumulating keeps its fills: retiring is
+    /// only for the moment before an entry, when no ledger is open.
+    #[tokio::test]
+    async fn retiring_never_consumes_an_open_trades_fills() {
+        let mut h = harness();
+        h.engine.begin_fill_ledger(OrderSide::Long);
+        h.connector
+            .push_fill("e1", OrderSide::Long, "1.1865", "84.30", None);
+        h.engine.retire_fills_from_before_this_entry().await;
+        h.harvest(T1_US).await;
+        assert_eq!(h.engine.entry_fills.fills, 1);
     }
 
     /// pairtrade#320 Codex review round 6: the same inversion as the
