@@ -4843,6 +4843,26 @@ impl EngineBLiveEngine {
         );
     }
 
+    /// The traded symbol's latest touch, for the journal line written at
+    /// the entry send. Reports whatever the feed holds, usable or not,
+    /// with its age: a stale quote is still worth knowing about, and
+    /// `submit_order` is what decides whether the order may go out.
+    fn entry_quote_note(&self, now_us: i64) -> String {
+        let symbol = &self.cfg.us_primary_symbol;
+        let feed = self.feed.lock().expect("price feed mutex");
+        match feed.latest.get(symbol) {
+            Some(o) => format!(
+                "quote at send for {symbol}: bid={:.4} ask={:.4} mid={:.4} spread_bps={:.2} age_ms={}",
+                o.best_bid,
+                o.best_ask,
+                o.mid,
+                (o.best_ask - o.best_bid) / o.mid * 1e4,
+                (now_us - o.received_at_us) / 1000
+            ),
+            None => format!("quote at send for {symbol}: none"),
+        }
+    }
+
     /// Mark today as acted on without a position (signal fired, order
     /// path ended flat): no retry today, same persistence as the
     /// no-signal path.
@@ -5403,6 +5423,10 @@ impl EngineBLiveEngine {
         // side; whatever remains unseen after it is retired uncounted.
         self.harvest_fills(now_us).await;
         self.retire_fills_from_before_this_entry().await;
+        // The touch as this process sees it at the send, so the entry's
+        // cost against the book can be measured afterwards. Logging only:
+        // it never gates or reprices the order.
+        log::info!("[ENTRY] {}", self.entry_quote_note(self.now()));
         let submit = self.submit_order(side, size, false).await;
         // Fresh clock: `now_us` is the tick's start time and the
         // eligibility fetch / position read / sendTx above can take
@@ -12107,6 +12131,40 @@ mod tests {
             .as_f64()
             .unwrap();
         assert!((gross - 0.5).abs() < 1e-9, "gross {gross}");
+    }
+
+    /// The line written at the entry send carries the touch, so the
+    /// entry's cost against the book is measurable afterwards (it was not:
+    /// only the fill price was recorded).
+    #[tokio::test]
+    async fn the_entry_send_logs_the_touch_it_saw() {
+        let h = harness();
+        let symbol = h.engine.cfg.us_primary_symbol.clone();
+        assert_eq!(
+            h.engine.entry_quote_note(T1_US),
+            format!("quote at send for {symbol}: none")
+        );
+        {
+            let mut feed = h.engine.feed.lock().unwrap();
+            let generation = feed.generation;
+            feed.latest.insert(
+                symbol.clone(),
+                PriceObs {
+                    mid: 84.31,
+                    best_bid: 84.27,
+                    best_ask: 84.35,
+                    received_at_us: T1_US - 250_000,
+                    exchange_ts_us: None,
+                    generation,
+                },
+            );
+        }
+        assert_eq!(
+            h.engine.entry_quote_note(T1_US),
+            format!(
+                "quote at send for {symbol}: bid=84.2700 ask=84.3500 mid=84.3100 spread_bps=9.49 age_ms=250"
+            )
+        );
     }
 
     /// bot-strategy#919, 2026-12-16: after a restart the venue replays
