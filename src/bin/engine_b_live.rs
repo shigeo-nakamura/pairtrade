@@ -4851,13 +4851,19 @@ impl EngineBLiveEngine {
         let symbol = &self.cfg.us_primary_symbol;
         let feed = self.feed.lock().expect("price feed mutex");
         match feed.latest.get(symbol) {
+            // Both ages: a quote can arrive late, so the local receive
+            // age alone would show a venue-stale quote as fresh.
             Some(o) => format!(
-                "quote at send for {symbol}: bid={:.4} ask={:.4} mid={:.4} spread_bps={:.2} age_ms={}",
+                "quote at send for {symbol}: bid={:.4} ask={:.4} mid={:.4} spread_bps={:.2} \
+                 recv_age_ms={} venue_age_ms={}",
                 o.best_bid,
                 o.best_ask,
                 o.mid,
                 (o.best_ask - o.best_bid) / o.mid * 1e4,
-                (now_us - o.received_at_us) / 1000
+                (now_us - o.received_at_us) / 1000,
+                o.exchange_ts_us
+                    .map(|ts_us| ((now_us - ts_us) / 1000).to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
             ),
             None => format!("quote at send for {symbol}: none"),
         }
@@ -12162,8 +12168,23 @@ mod tests {
         assert_eq!(
             h.engine.entry_quote_note(T1_US),
             format!(
-                "quote at send for {symbol}: bid=84.2700 ask=84.3500 mid=84.3100 spread_bps=9.49 age_ms=250"
+                "quote at send for {symbol}: bid=84.2700 ask=84.3500 mid=84.3100 spread_bps=9.49 \
+                 recv_age_ms=250 venue_age_ms=unknown"
             )
+        );
+        // Received just now, but 3 s old at the venue: both are shown.
+        {
+            let mut feed = h.engine.feed.lock().unwrap();
+            let obs = feed.latest.get_mut(&symbol).unwrap();
+            obs.received_at_us = T1_US;
+            obs.exchange_ts_us = Some(T1_US - 3_000_000);
+        }
+        assert!(
+            h.engine
+                .entry_quote_note(T1_US)
+                .ends_with("recv_age_ms=0 venue_age_ms=3000"),
+            "{}",
+            h.engine.entry_quote_note(T1_US)
         );
     }
 
